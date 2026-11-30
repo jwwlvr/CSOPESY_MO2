@@ -797,36 +797,72 @@ bool parse_instruction(const std::string& raw, Instruction& ins) {
 
 // [MO2, not wired into screen yet] `text` is everything after the memory size, e.g.  "DECLARE a 1; PRINT(\"hi\")"
 bool parse_program(const std::string& text, std::vector<Instruction>& out) {
+    constexpr size_t MIN_SCREEN_C_INS = 1;
+    constexpr size_t MAX_SCREEN_C_INS = 50;
+    out.clear();
     std::string t = trim(text);
-    if (t.size() < 2 || t.front() != '"' || t.back() != '"') return false;
-    t = t.substr(1, t.size() - 2);
 
-    // unescape \" -> "
+    // Instructions must be enclosed in double quotes
+    if (t.size() < 2 || t.front() != '"' || t.back() != '"') {
+        return false;
+    }
+    // Remove the outer quotation marks
+    t = t.substr(1, t.size() - 2);
+    // Unescape escaped quotation marks
     std::string un;
     for (size_t i = 0; i < t.size(); ++i) {
-        if (t[i] == '\\' && i + 1 < t.size() && t[i + 1] == '"') { un += '"'; ++i; }
-        else un += t[i];
+        if (t[i] == '\\' && i + 1 < t.size() && t[i + 1] == '"') {
+            un += '"';
+            ++i;
+        } else {
+            un += t[i];
+        }
     }
-
-    // split on ';' (ignoring ';' inside "...")
+    // Split instructions using semicolons,
+    // ignoring semicolons inside quoted strings
     std::vector<std::string> parts;
     std::string cur;
     bool inq = false;
+
     for (char ch : un) {
-        if (ch == '"') inq = !inq;
-        if (ch == ';' && !inq) { parts.push_back(cur); cur.clear(); }
-        else cur += ch;
+        if (ch == '"') {
+            inq = !inq;
+        }
+
+        if (ch == ';' && !inq) {
+            parts.push_back(cur);
+            cur.clear();
+        } else {
+            cur += ch;
+        }
+    }
+    // Reject unmatched quotation marks
+    if (inq) {
+        return false;
     }
     parts.push_back(cur);
-
+    
+    // Validate and parse each instruction
     for (const auto& p : parts) {
-        if (trim(p).empty()) continue;
+        if (trim(p).empty()) {
+            return false;
+        }
         Instruction ins;
-        if (!parse_instruction(p, ins)) return false;
+        if (!parse_instruction(p, ins)) {
+            out.clear();
+            return false;
+        }
         out.push_back(std::move(ins));
+        // Stop if more than 50 instructions are provided
+        if (out.size() > MAX_SCREEN_C_INS) {
+            out.clear();
+            return false;
+        }
     }
-    return !out.empty() && out.size() <= 50;
+    return out.size() >= MIN_SCREEN_C_INS &&
+           out.size() <= MAX_SCREEN_C_INS;
 }
+
 
 // Moves the process stack forward to the next instruction, returning true if there is a next instruction, false if the process has finished.
 bool advance(Process& proc) {
@@ -1397,19 +1433,76 @@ void cmd_screen(std::string_view args) {
 
     if (flag == "-ls") {
         cmd_screen_ls();
+    
     } else if (flag == "-s" && !name.empty()) {
         std::string size_s;
-        iss >> size_s;
-        uint64_t mem = 0;
-        if (size_s.empty()) {
-            mem = random_proc_mem();
-        } else if (!parse_mem_pow2(size_s, mem)) {
-            print_message("Invalid memory allocation.");   // outside [2^6, 2^16] or not a power of 2
+        std::string extra;
+        // Memory size is mandatory
+        if (!(iss >> size_s)) {
+            print_message("Invalid command.");
             return;
         }
-        ProcPtr proc = g_scheduler.create_process(name, static_cast<uint32_t>(mem));
-        if (!proc) print_message("Process " + name + " already exists.");
-        else       process_screen(proc);
+        // Reject additional arguments
+        if (iss >> extra) {
+            print_message("Invalid command.");
+            return;
+        }
+        uint64_t mem = 0;
+        // Validate memory allocation
+        if (!parse_mem_pow2(size_s, mem)) {
+            print_message("Invalid memory allocation.");
+            return;
+        }
+        ProcPtr proc = g_scheduler.create_process(
+            name,
+            static_cast<uint32_t>(mem)
+        );
+        if (!proc) {
+            print_message("Process " + name + " already exists.");
+        } else {
+            process_screen(proc);
+        }
+    
+    } else if (flag == "-c" && !name.empty()) {
+        std::string size_s;
+        // Memory size is mandatory
+        if (!(iss >> size_s)) {
+            print_message("Invalid command.");
+            return;
+        }
+        uint64_t mem = 0;
+        // Validate memory allocation
+        if (!parse_mem_pow2(size_s, mem)) {
+            print_message("Invalid memory allocation.");
+            return;
+        }
+        // Get the remaining instruction string
+        std::string rest;
+        std::getline(iss, rest);
+        rest = trim(rest);
+        // Instructions must be provided
+        if (rest.empty()) {
+            print_message("Invalid command.");
+            return;
+        }
+        std::vector<Instruction> program;
+        // Validate and parse user-defined instructions
+        if (!parse_program(rest, program)) {
+            print_message("invalid command");
+            return;
+        }
+        // Create process with the validated program
+        ProcPtr proc = g_scheduler.create_process(
+            name,
+            static_cast<uint32_t>(mem),
+            &program
+        );
+
+        if (!proc) {
+            print_message("Process " + name + " already exists.");
+        } else {
+            process_screen(proc);
+        }
     } else if (flag == "-r" && !name.empty()) {
         ProcPtr proc;
         bool violated = false;
@@ -1433,8 +1526,8 @@ void cmd_screen(std::string_view args) {
             process_screen(proc);
         }
     } else {
-        print_message("Usage: screen -s <n> | screen -r <n> | screen -ls");
-    }
+        print_message("Usage: screen -s <name> <memory_size> | screen -c <name> <memory_size> <instructions> | screen -r <name> | screen -ls");
+        }
 }
 
 
@@ -1501,6 +1594,13 @@ int main() {
             }
             // TODO MO2: else if (cmd == "process-smi") cmd_process_smi();
             // TODO MO2: else if (cmd == "vmstat")      cmd_vmstat(args);
+            else if (cmd == "process-smi") {
+                cmd_process_smi();
+            }
+            else if (cmd == "vmstat") {
+                cmd_vmstat(args);
+            }
+            
             else if (cmd == "clear" || cmd == "cls") {
                 clear_screen();
                 print_banner();
