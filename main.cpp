@@ -46,6 +46,7 @@ constexpr uint32_t SYMTAB_BYTES = 64;
 constexpr uint32_t MAX_VARS     = SYMTAB_BYTES / 2;
 constexpr uint32_t MEM_MIN      = 64;
 constexpr uint32_t MEM_MAX      = 65536;
+constexpr size_t   SCREEN_C_INS_COUNT = 150;
 constexpr const char* BACKING_STORE_PATH = "csopesy-backing-store.txt";
 
 // will use config.txt to set these values
@@ -456,6 +457,7 @@ struct MemoryManager {
             else ++it;
         }
         owners.erase(p.id);
+        flush_backing(false);
     }
 
     uint32_t resident_pages(const Process& p) const {
@@ -478,6 +480,7 @@ struct MemoryManager {
                                phys.begin() + static_cast<size_t>(fi + 1) * frame_size);
                 backing[{o->id, f.page}] = std::move(be);
                 backing_dirty = true;
+                flush_backing(true);
             }
             e.valid = false;
             e.dirty = false;
@@ -795,7 +798,7 @@ bool parse_instruction(const std::string& raw, Instruction& ins) {
     return false;
 }
 
-// [MO2, not wired into screen yet] `text` is everything after the memory size, e.g.  "DECLARE a 1; PRINT(\"hi\")"
+// screen -c parser: `text` is everything after the memory size, e.g. "DECLARE a 1; PRINT(\"hi\"); ..."
 bool parse_program(const std::string& text, std::vector<Instruction>& out) {
     std::string t = trim(text);
     if (t.size() < 2 || t.front() != '"' || t.back() != '"') return false;
@@ -825,7 +828,7 @@ bool parse_program(const std::string& text, std::vector<Instruction>& out) {
         if (!parse_instruction(p, ins)) return false;
         out.push_back(std::move(ins));
     }
-    return !out.empty() && out.size() <= 50;
+    return out.size() == SCREEN_C_INS_COUNT;
 }
 
 // Moves the process stack forward to the next instruction, returning true if there is a next instruction, false if the process has finished.
@@ -1100,18 +1103,18 @@ struct Scheduler {
 
         // tick thread: advances time, wakes sleepers, generates processes, flushes the backing store
         tick_thread = std::thread([this] {
-            uint32_t since_batch = 0;
+            uint64_t since_batch = 0;
             while (running) {
                 std::this_thread::sleep_for(std::chrono::milliseconds(TICK_MS));
                 {
                     std::lock_guard<std::mutex> lock(m);
                     uint64_t now = ++g_cpu_ticks;
                     wake_sleepers(now);
-                    if (g_generating && ++since_batch >= g_config.batch_process_freq * 10u && ready.size() < cores.size()) {
+                    if (g_generating && ++since_batch >= g_config.batch_process_freq) {
                         since_batch = 0;
                         add_process_locked(generate_dummy_process(next_name(), random_proc_mem()));
                     }
-                    g_mem.flush_backing(false);   // no-op unless pages were swapped in/out this tick
+                    g_mem.flush_backing(false);
                 }
                 cv.notify_all(); // let every core run this tick
             }
@@ -1388,9 +1391,6 @@ void process_screen(const ProcPtr& proc) {
 }
 
 void cmd_screen(std::string_view args) {
-    // MO1 commands: screen -s <name> | screen -r <name> | screen -ls
-    // (MO2-ready: -s also accepts an optional <mem> size; without it a random size from config is used.
-    //  screen -c is implemented via parse_program() but not wired in yet.)
     std::istringstream iss{std::string(args)};
     std::string flag, name;
     iss >> flag >> name;
@@ -1404,10 +1404,31 @@ void cmd_screen(std::string_view args) {
         if (size_s.empty()) {
             mem = random_proc_mem();
         } else if (!parse_mem_pow2(size_s, mem)) {
-            print_message("Invalid memory allocation.");   // outside [2^6, 2^16] or not a power of 2
+            print_message("invalid memory allocation");
             return;
         }
         ProcPtr proc = g_scheduler.create_process(name, static_cast<uint32_t>(mem));
+        if (!proc) print_message("Process " + name + " already exists.");
+        else       process_screen(proc);
+    } else if (flag == "-c" && !name.empty()) {
+        std::string size_s;
+        if (!(iss >> size_s)) {
+            print_message("invalid command");
+            return;
+        }
+        uint64_t mem = 0;
+        if (!parse_mem_pow2(size_s, mem)) {
+            print_message("invalid memory allocation");
+            return;
+        }
+        std::string rest;
+        std::getline(iss, rest);
+        std::vector<Instruction> prog;
+        if (!parse_program(rest, prog)) {
+            print_message("invalid command");
+            return;
+        }
+        ProcPtr proc = g_scheduler.create_process(name, static_cast<uint32_t>(mem), &prog);
         if (!proc) print_message("Process " + name + " already exists.");
         else       process_screen(proc);
     } else if (flag == "-r" && !name.empty()) {
@@ -1433,7 +1454,7 @@ void cmd_screen(std::string_view args) {
             process_screen(proc);
         }
     } else {
-        print_message("Usage: screen -s <n> | screen -r <n> | screen -ls");
+        print_message("invalid command");
     }
 }
 
@@ -1499,8 +1520,12 @@ int main() {
             else if (cmd == "report-util") {
                 cmd_report_util();
             }
-            // TODO MO2: else if (cmd == "process-smi") cmd_process_smi();
-            // TODO MO2: else if (cmd == "vmstat")      cmd_vmstat(args);
+            else if (cmd == "process-smi") {
+                cmd_process_smi();
+            }
+            else if (cmd == "vmstat") {
+                cmd_vmstat(args);
+            }
             else if (cmd == "clear" || cmd == "cls") {
                 clear_screen();
                 print_banner();
