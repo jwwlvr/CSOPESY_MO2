@@ -219,7 +219,6 @@ struct Process {
     std::string start_time, end_time;
     uint64_t wake_tick = 0;
     uint32_t quantum_used = 0;
-    std::mutex  m;
     std::vector<Frame> stack;
 
     // memory
@@ -316,72 +315,6 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
-// generates a randomized operand (either an existing variable or a uint16 immediate)
-Operand generate_random_operand(const std::vector<std::string>& var_pool) {
-    Operand op;
-    if (!var_pool.empty() && random_int(0, 1) == 0) {
-        op.is_var = true;
-        op.name = var_pool[random_int(0, static_cast<int>(var_pool.size()) - 1)];
-    } else {
-        op.is_var = false;
-        op.value = static_cast<uint16_t>(random_int(0, 100));
-    }
-    return op;
-}
-
-// random instruction generator with nested FOR loops
-Instruction generate_random_instruction(const std::string& proc_name, std::vector<std::string>& var_pool, int depth = 0) {
-    Instruction ins;
-
-    // Pick instruction type: 0: PRINT, 1: DECLARE, 2: ADD, 3: SUBTRACT, 4: SLEEP, 5: FOR
-    int max_type = (depth < 3) ? 5 : 4;
-    int type_idx = random_int(0, max_type);
-
-    switch (type_idx) {
-        case 0: {
-            ins.type = InsType::PRINT;
-            ins.msg = "Hello world from " + proc_name + "!";
-            break;
-        }
-        case 1: {
-            ins.type = InsType::DECLARE;
-            ins.var = "var_" + std::to_string(var_pool.size() + 1);
-            ins.a.is_var = false;
-            ins.a.value = static_cast<uint16_t>(random_int(0, 1000));
-            var_pool.push_back(ins.var);
-            break;
-        }
-        case 2:
-        case 3: {
-            ins.type = (type_idx == 2) ? InsType::ADD : InsType::SUBTRACT;
-            if (var_pool.empty()) {
-                ins.var = "var_1";
-                var_pool.push_back(ins.var);
-            } else {
-                ins.var = var_pool[random_int(0, static_cast<int>(var_pool.size()) - 1)];
-            }
-            ins.a = generate_random_operand(var_pool);
-            ins.b = generate_random_operand(var_pool);
-            break;
-        }
-        case 4: {
-            ins.type = InsType::SLEEP;
-            ins.sleep = static_cast<uint8_t>(random_int(1, 5));
-            break;
-        }
-        case 5: {
-            ins.type = InsType::FOR;
-            ins.repeats = static_cast<uint32_t>(random_int(2, 4));
-            int body_size = random_int(1, 3);
-            for (int i = 0; i < body_size; ++i) {
-                ins.body.push_back(generate_random_instruction(proc_name, var_pool, depth + 1));
-            }
-            break;
-        }
-    }
-    return ins;
-}
-
 // assign line nums to instructions
 void num_lines(std::vector<Instruction>& ins_list, size_t& next) {
     for (auto& ins : ins_list) {
@@ -390,18 +323,6 @@ void num_lines(std::vector<Instruction>& ins_list, size_t& next) {
             num_lines(ins.body, next);
         }
     }
-}
-
-// Recursively counts total code lines represented by instructions (including loop bodies)
-size_t count_instruction_lines(const std::vector<Instruction>& ins_list) {
-    size_t total = 0;
-    for (const auto& ins : ins_list) {
-        total++;
-        if (ins.type == InsType::FOR) {
-            total += count_instruction_lines(ins.body);
-        }
-    }
-    return total;
 }
 
 // memory  maanager
