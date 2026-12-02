@@ -46,7 +46,10 @@ constexpr uint32_t SYMTAB_BYTES = 64;
 constexpr uint32_t MAX_VARS     = SYMTAB_BYTES / 2;
 constexpr uint32_t MEM_MIN      = 64;
 constexpr uint32_t MEM_MAX      = 65536;
-constexpr size_t   SCREEN_C_INS_COUNT = 150;
+// 1-50 instructions per process for screen -s
+constexpr size_t SCREEN_C_MIN_INS = 1;
+constexpr size_t SCREEN_C_MAX_INS = 50;
+
 constexpr const char* BACKING_STORE_PATH = "csopesy-backing-store.txt";
 
 // will use config.txt to set these values
@@ -257,13 +260,13 @@ R"(+------------------------------------------------------------------+
 }
 
 void print_welcome() {
-    std::cout << COLOR_YELLOW << "Welcome to CSOPESY Emulator!\n\n"
+    std::cout << COLOR_YELLOW << "Welcome to CSOPESY Multitasking OS!\n\n"
               << "Developers:\n" << COLOR_GREEN
               << "Austria, Ma. Alexandria\n"
               << "De Leon, Sofia Ysabela\n"
               << "Guererro, Laura Mae\n"
               << "Patricio, Anne Beatriz\n\n"
-              << COLOR_YELLOW << "Last updated: 2026-11-15\n"
+              << COLOR_YELLOW << "Last updated: 2026-12-02\n"
               << RESET_COLOR << "----------------------------------------\n";
 }
 
@@ -798,38 +801,84 @@ bool parse_instruction(const std::string& raw, Instruction& ins) {
     return false;
 }
 
-// screen -c parser: `text` is everything after the memory size, e.g. "DECLARE a 1; PRINT(\"hi\"); ..."
+// parse to valid instruction list (or return false if invalid). Handles unescaping and splitting by semicolons.
 bool parse_program(const std::string& text, std::vector<Instruction>& out) {
-    std::string t = trim(text);
-    if (t.size() < 2 || t.front() != '"' || t.back() != '"') return false;
-    t = t.substr(1, t.size() - 2);
+    out.clear();
 
-    // unescape \" -> "
-    std::string un;
-    for (size_t i = 0; i < t.size(); ++i) {
-        if (t[i] == '\\' && i + 1 < t.size() && t[i + 1] == '"') { un += '"'; ++i; }
-        else un += t[i];
+    std::string t = trim(text);
+
+    // Program must be enclosed in double quotes
+    if (t.size() < 2 || t.front() != '"' || t.back() != '"') {
+        return false;
     }
 
-    // split on ';' (ignoring ';' inside "...")
+    t = t.substr(1, t.size() - 2);
+
+    // Unescape \" into "
+    std::string un;
+
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (t[i] == '\\' && i + 1 < t.size() && t[i + 1] == '"') {
+            un += '"';
+            ++i;
+        } else {
+            un += t[i];
+        }
+    }
+
+    // Split instructions using semicolons.
+    // Ignore semicolons inside PRINT strings.
     std::vector<std::string> parts;
     std::string cur;
     bool inq = false;
+
     for (char ch : un) {
-        if (ch == '"') inq = !inq;
-        if (ch == ';' && !inq) { parts.push_back(cur); cur.clear(); }
-        else cur += ch;
+        if (ch == '"') {
+            inq = !inq;
+        }
+
+        if (ch == ';' && !inq) {
+            parts.push_back(cur);
+            cur.clear();
+        } else {
+            cur += ch;
+        }
     }
+
+    // Reject unmatched quotation marks
+    if (inq) {
+        return false;
+    }
+
     parts.push_back(cur);
 
+    std::vector<Instruction> parsed;
+
     for (const auto& p : parts) {
-        if (trim(p).empty()) continue;
+        if (trim(p).empty()) {
+            continue;
+        }
+
         Instruction ins;
-        if (!parse_instruction(p, ins)) return false;
-        out.push_back(std::move(ins));
+
+        if (!parse_instruction(p, ins)) {
+            return false;
+        }
+
+        parsed.push_back(std::move(ins));
     }
-    return out.size() == SCREEN_C_INS_COUNT;
+
+    // MO2 requirement: 1 to 50 instructions
+    if (parsed.size() < SCREEN_C_MIN_INS ||
+        parsed.size() > SCREEN_C_MAX_INS) {
+        return false;
+    }
+
+    out = std::move(parsed);
+
+    return true;
 }
+
 
 // Moves the process stack forward to the next instruction, returning true if there is a next instruction, false if the process has finished.
 bool advance(Process& proc) {
@@ -1390,73 +1439,133 @@ void process_screen(const ProcPtr& proc) {
     }
 }
 
+// lists processes, creates a new process, or reopens an existing process screen
 void cmd_screen(std::string_view args) {
     std::istringstream iss{std::string(args)};
     std::string flag, name;
+
     iss >> flag >> name;
 
     if (flag == "-ls") {
-        cmd_screen_ls();
-    } else if (flag == "-s" && !name.empty()) {
-        std::string size_s;
-        iss >> size_s;
-        uint64_t mem = 0;
-        if (size_s.empty()) {
-            mem = random_proc_mem();
-        } else if (!parse_mem_pow2(size_s, mem)) {
-            print_message("invalid memory allocation");
-            return;
-        }
-        ProcPtr proc = g_scheduler.create_process(name, static_cast<uint32_t>(mem));
-        if (!proc) print_message("Process " + name + " already exists.");
-        else       process_screen(proc);
-    } else if (flag == "-c" && !name.empty()) {
-        std::string size_s;
-        if (!(iss >> size_s)) {
+        std::string extra;
+
+        if (iss >> extra) {
             print_message("invalid command");
             return;
         }
+
+        cmd_screen_ls();
+    }
+
+    // Create a process with a specified memory allocation
+    else if (flag == "-s" && !name.empty()) {
+        std::string size_s;
+        std::string extra;
+
+        if (!(iss >> size_s) || (iss >> extra)) {
+            print_message("invalid command");
+            return;
+        }
+
         uint64_t mem = 0;
+
         if (!parse_mem_pow2(size_s, mem)) {
             print_message("invalid memory allocation");
             return;
         }
+
+        ProcPtr proc = g_scheduler.create_process(
+            name, static_cast<uint32_t>(mem)
+        );
+
+        if (!proc) {
+            print_message("Process " + name + " already exists.");
+        } else {
+            process_screen(proc);
+        }
+    }
+
+    // Create a process with user-defined instructions
+    else if (flag == "-c" && !name.empty()) {
+        std::string size_s;
+
+        if (!(iss >> size_s)) {
+            print_message("invalid command");
+            return;
+        }
+
+        uint64_t mem = 0;
+
+        if (!parse_mem_pow2(size_s, mem)) {
+            print_message("invalid memory allocation");
+            return;
+        }
+
         std::string rest;
         std::getline(iss, rest);
+
         std::vector<Instruction> prog;
+
         if (!parse_program(rest, prog)) {
             print_message("invalid command");
             return;
         }
-        ProcPtr proc = g_scheduler.create_process(name, static_cast<uint32_t>(mem), &prog);
-        if (!proc) print_message("Process " + name + " already exists.");
-        else       process_screen(proc);
-    } else if (flag == "-r" && !name.empty()) {
-        ProcPtr proc;
-        bool violated = false;
-        std::string vtime; uint32_t vaddr = 0;
-        {
-            std::lock_guard<std::mutex> lock(g_scheduler.m);
-            auto it = g_scheduler.by_name.find(name);
-            if (it != g_scheduler.by_name.end()) {
-                if (it->second->state != State::FINISHED) proc = it->second;
-                else if (it->second->violated) {
-                    violated = true; vtime = it->second->violation_time; vaddr = it->second->violation_addr;
-                }
-            }
-        }
-        if (violated) {
-            print_message("Process " + name + " shut down due to memory access violation error that occurred at " +
-                          vtime + ". " + to_hex(vaddr) + " invalid.");
-        } else if (!proc) {
-            print_message("Process " + name + " not found.");
+
+        ProcPtr proc = g_scheduler.create_process(
+            name, static_cast<uint32_t>(mem), &prog
+        );
+
+        if (!proc) {
+            print_message("Process " + name + " already exists.");
         } else {
             process_screen(proc);
         }
-    } else {
+    }
+
+    // Reopen an existing process screen
+    else if (flag == "-r" && !name.empty()) {
+        ProcPtr proc;
+        bool violated = false;
+
+        std::string vtime;
+        uint32_t vaddr = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(g_scheduler.m);
+
+            auto it = g_scheduler.by_name.find(name);
+
+            if (it != g_scheduler.by_name.end()) {
+                if (it->second->state != State::FINISHED) {
+                    proc = it->second;
+                } else if (it->second->violated) {
+                    violated = true;
+                    vtime = it->second->violation_time;
+                    vaddr = it->second->violation_addr;
+                }
+            }
+        }
+
+        if (violated) {
+            print_message(
+                "Process " + name +
+                " shut down due to memory access violation error that occurred at " +
+                vtime + ". " + to_hex(vaddr) + " invalid."
+            );
+        }
+        else if (!proc) {
+            print_message("Process " + name + " not found.");
+        }
+        else {
+            process_screen(proc);
+        }
+    }
+
+    else {
         print_message("invalid command");
     }
 }
+
 
 
 int main() {
