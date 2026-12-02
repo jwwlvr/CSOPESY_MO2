@@ -451,17 +451,38 @@ struct MemoryManager {
         p->pages.assign(pages_for(p->mem_size), PageEntry{});
     }
 
-    // free all frames + backing-store entries of a finished/terminated process
+    // properly release all physical frames and backing store pages belonging to process p
     void release(Process& p) {
-        for (auto& f : frames) if (f.pid == p.id) f.pid = -1;
-        for (auto& e : p.pages) e.valid = false;
-        for (auto it = backing.begin(); it != backing.end();) {
-            if (it->first.first == p.id) { it = backing.erase(it); backing_dirty = true; }
-            else ++it;
+        for (uint32_t i = 0; i < frames.size(); ++i) {
+            if (frames[i].pid == p.id) {
+                std::memset(
+                    phys.data() + static_cast<size_t>(i) * frame_size,
+                    0,
+                    frame_size
+                );
+                frames[i] = FrameInfo{};
+            }
         }
+
+        for (auto& e : p.pages) {
+            e.valid = false;
+            e.frame = 0;
+            e.dirty = false;
+        }
+
+        for (auto it = backing.begin(); it != backing.end();) {
+            if (it->first.first == p.id) {
+                it = backing.erase(it);
+                backing_dirty = true;
+            } else {
+                ++it;
+            }
+        }
+
         owners.erase(p.id);
         flush_backing(false);
     }
+
 
     uint32_t resident_pages(const Process& p) const {
         uint32_t n = 0;
@@ -489,11 +510,16 @@ struct MemoryManager {
             e.dirty = false;
         }
         ++paged_out;
-        f.pid = -1;
+        f = FrameInfo{};
     }
 
     // Bring (p, page) into a frame. Never evicts pages listed in `pinned` that belong to p
     bool load_page(Process& p, uint32_t page, const std::vector<uint32_t>& pinned) {
+       // check for invalid page num
+        if (page >= p.pages.size() || frame_size == 0 || num_frames == 0) {
+            return false;
+        }
+        
         int fi = -1;
         for (uint32_t i = 0; i < num_frames; ++i)
             if (frames[i].pid < 0) { 
@@ -520,12 +546,21 @@ struct MemoryManager {
         uint8_t* dst = &phys[static_cast<size_t>(fi) * frame_size];
         PageEntry& e = p.pages[page];
         auto it = backing.find({p.id, page});
-        if (it != backing.end()) { // page-in from the backing store
+        if (it != backing.end()) {
+            // Restore the page from the backing store
+            if (it->second.data.size() != frame_size) {
+                return false;
+            }
+
             std::memcpy(dst, it->second.data.data(), frame_size);
+
             backing.erase(it);
             backing_dirty = true;
-            e.dirty = true; // the only copy now lives in RAM
+
+            // The restored page is now in physical memory
+            e.dirty = true;
         } else {
+            // New page: initialize its contents to zero
             std::memset(dst, 0, frame_size);
             e.dirty = false;
         }
@@ -766,7 +801,9 @@ bool parse_instruction(const std::string& raw, Instruction& ins) {
         return true;
     }
 
-    std::istringstream is(s);
+    std::string norm = s;
+    for (char& ch : norm) if (ch == '(' || ch == ')' || ch == ',') ch = ' ';
+    std::istringstream is(norm);
     std::vector<std::string> t;
     for (std::string w; is >> w;) t.push_back(w);
     std::string op = t[0];
@@ -923,15 +960,31 @@ bool plan_access(const Process& p, const Instruction& ins, std::vector<uint32_t>
     if (sym) need.push_back(0);   // symbol table lives in page 0
 
     if (ins.type == InsType::READ || ins.type == InsType::WRITE) {
-        // valid user addresses: [SYMTAB_BYTES, mem_size - 2]  (a uint16 must fit; symbol table is off-limits)
-        if (ins.addr < SYMTAB_BYTES || static_cast<uint64_t>(ins.addr) + 2 > p.mem_size) {
+        // The symbol table occupies the first 64 bytes.
+        // User READ/WRITE operations must stay within the process's memory.
+        const uint64_t access_end = static_cast<uint64_t>(ins.addr) + sizeof(uint16_t);
+
+        if (access_end > p.mem_size) {
             bad_addr = ins.addr;
             return false;
         }
+
+        // Verify that the calculated pages are valid.
         uint32_t p1 = ins.addr / g_mem.frame_size;
-        uint32_t p2 = (ins.addr + 1) / g_mem.frame_size;   // a uint16 can straddle two pages
-        if (std::find(need.begin(), need.end(), p1) == need.end()) need.push_back(p1);
-        if (std::find(need.begin(), need.end(), p2) == need.end()) need.push_back(p2);
+        uint32_t p2 = (ins.addr + 1) / g_mem.frame_size;
+
+        if (p1 >= p.pages.size() || p2 >= p.pages.size()) {
+            bad_addr = ins.addr;
+            return false;
+        }
+
+        if (std::find(need.begin(), need.end(), p1) == need.end()) {
+            need.push_back(p1);
+        }
+
+        if (std::find(need.begin(), need.end(), p2) == need.end()) {
+            need.push_back(p2);
+        }
     }
     return true;
 }
@@ -1337,6 +1390,12 @@ void cmd_process_smi() {
 
 // "vmstat": detailed memory / CPU tick / paging counters. "vmstat -f" also prints the frame table.
 void cmd_vmstat(std::string_view args) {
+    // check for invalid arguments
+    if (!args.empty() && args != "-f") {
+        print_message("invalid command");
+        return;
+    }
+
     std::ostringstream os;
     {
         std::lock_guard<std::mutex> lock(g_scheduler.m);
