@@ -46,7 +46,10 @@ constexpr uint32_t SYMTAB_BYTES = 64;
 constexpr uint32_t MAX_VARS     = SYMTAB_BYTES / 2;
 constexpr uint32_t MEM_MIN      = 64;
 constexpr uint32_t MEM_MAX      = 65536;
-constexpr size_t   SCREEN_C_INS_COUNT = 150;
+// 1-50 instructions per process for screen -s
+constexpr size_t SCREEN_C_MIN_INS = 1;
+constexpr size_t SCREEN_C_MAX_INS = 50;
+
 constexpr const char* BACKING_STORE_PATH = "csopesy-backing-store.txt";
 
 // will use config.txt to set these values
@@ -216,7 +219,6 @@ struct Process {
     std::string start_time, end_time;
     uint64_t wake_tick = 0;
     uint32_t quantum_used = 0;
-    std::mutex  m;
     std::vector<Frame> stack;
 
     // memory
@@ -257,13 +259,13 @@ R"(+------------------------------------------------------------------+
 }
 
 void print_welcome() {
-    std::cout << COLOR_YELLOW << "Welcome to CSOPESY Emulator!\n\n"
+    std::cout << COLOR_YELLOW << "Welcome to CSOPESY Multitasking OS!\n\n"
               << "Developers:\n" << COLOR_GREEN
               << "Austria, Ma. Alexandria\n"
               << "De Leon, Sofia Ysabela\n"
               << "Guererro, Laura Mae\n"
               << "Patricio, Anne Beatriz\n\n"
-              << COLOR_YELLOW << "Last updated: 2026-11-15\n"
+              << COLOR_YELLOW << "Last updated: 2026-12-02\n"
               << RESET_COLOR << "----------------------------------------\n";
 }
 
@@ -313,72 +315,6 @@ std::string trim(const std::string& s) {
     return s.substr(a, b - a + 1);
 }
 
-// generates a randomized operand (either an existing variable or a uint16 immediate)
-Operand generate_random_operand(const std::vector<std::string>& var_pool) {
-    Operand op;
-    if (!var_pool.empty() && random_int(0, 1) == 0) {
-        op.is_var = true;
-        op.name = var_pool[random_int(0, static_cast<int>(var_pool.size()) - 1)];
-    } else {
-        op.is_var = false;
-        op.value = static_cast<uint16_t>(random_int(0, 100));
-    }
-    return op;
-}
-
-// random instruction generator with nested FOR loops
-Instruction generate_random_instruction(const std::string& proc_name, std::vector<std::string>& var_pool, int depth = 0) {
-    Instruction ins;
-
-    // Pick instruction type: 0: PRINT, 1: DECLARE, 2: ADD, 3: SUBTRACT, 4: SLEEP, 5: FOR
-    int max_type = (depth < 3) ? 5 : 4;
-    int type_idx = random_int(0, max_type);
-
-    switch (type_idx) {
-        case 0: {
-            ins.type = InsType::PRINT;
-            ins.msg = "Hello world from " + proc_name + "!";
-            break;
-        }
-        case 1: {
-            ins.type = InsType::DECLARE;
-            ins.var = "var_" + std::to_string(var_pool.size() + 1);
-            ins.a.is_var = false;
-            ins.a.value = static_cast<uint16_t>(random_int(0, 1000));
-            var_pool.push_back(ins.var);
-            break;
-        }
-        case 2:
-        case 3: {
-            ins.type = (type_idx == 2) ? InsType::ADD : InsType::SUBTRACT;
-            if (var_pool.empty()) {
-                ins.var = "var_1";
-                var_pool.push_back(ins.var);
-            } else {
-                ins.var = var_pool[random_int(0, static_cast<int>(var_pool.size()) - 1)];
-            }
-            ins.a = generate_random_operand(var_pool);
-            ins.b = generate_random_operand(var_pool);
-            break;
-        }
-        case 4: {
-            ins.type = InsType::SLEEP;
-            ins.sleep = static_cast<uint8_t>(random_int(1, 5));
-            break;
-        }
-        case 5: {
-            ins.type = InsType::FOR;
-            ins.repeats = static_cast<uint32_t>(random_int(2, 4));
-            int body_size = random_int(1, 3);
-            for (int i = 0; i < body_size; ++i) {
-                ins.body.push_back(generate_random_instruction(proc_name, var_pool, depth + 1));
-            }
-            break;
-        }
-    }
-    return ins;
-}
-
 // assign line nums to instructions
 void num_lines(std::vector<Instruction>& ins_list, size_t& next) {
     for (auto& ins : ins_list) {
@@ -387,18 +323,6 @@ void num_lines(std::vector<Instruction>& ins_list, size_t& next) {
             num_lines(ins.body, next);
         }
     }
-}
-
-// Recursively counts total code lines represented by instructions (including loop bodies)
-size_t count_instruction_lines(const std::vector<Instruction>& ins_list) {
-    size_t total = 0;
-    for (const auto& ins : ins_list) {
-        total++;
-        if (ins.type == InsType::FOR) {
-            total += count_instruction_lines(ins.body);
-        }
-    }
-    return total;
 }
 
 // memory  maanager
@@ -448,17 +372,38 @@ struct MemoryManager {
         p->pages.assign(pages_for(p->mem_size), PageEntry{});
     }
 
-    // free all frames + backing-store entries of a finished/terminated process
+    // properly release all physical frames and backing store pages belonging to process p
     void release(Process& p) {
-        for (auto& f : frames) if (f.pid == p.id) f.pid = -1;
-        for (auto& e : p.pages) e.valid = false;
-        for (auto it = backing.begin(); it != backing.end();) {
-            if (it->first.first == p.id) { it = backing.erase(it); backing_dirty = true; }
-            else ++it;
+        for (uint32_t i = 0; i < frames.size(); ++i) {
+            if (frames[i].pid == p.id) {
+                std::memset(
+                    phys.data() + static_cast<size_t>(i) * frame_size,
+                    0,
+                    frame_size
+                );
+                frames[i] = FrameInfo{};
+            }
         }
+
+        for (auto& e : p.pages) {
+            e.valid = false;
+            e.frame = 0;
+            e.dirty = false;
+        }
+
+        for (auto it = backing.begin(); it != backing.end();) {
+            if (it->first.first == p.id) {
+                it = backing.erase(it);
+                backing_dirty = true;
+            } else {
+                ++it;
+            }
+        }
+
         owners.erase(p.id);
         flush_backing(false);
     }
+
 
     uint32_t resident_pages(const Process& p) const {
         uint32_t n = 0;
@@ -486,11 +431,16 @@ struct MemoryManager {
             e.dirty = false;
         }
         ++paged_out;
-        f.pid = -1;
+        f = FrameInfo{};
     }
 
     // Bring (p, page) into a frame. Never evicts pages listed in `pinned` that belong to p
     bool load_page(Process& p, uint32_t page, const std::vector<uint32_t>& pinned) {
+       // check for invalid page num
+        if (page >= p.pages.size() || frame_size == 0 || num_frames == 0) {
+            return false;
+        }
+        
         int fi = -1;
         for (uint32_t i = 0; i < num_frames; ++i)
             if (frames[i].pid < 0) { 
@@ -517,12 +467,21 @@ struct MemoryManager {
         uint8_t* dst = &phys[static_cast<size_t>(fi) * frame_size];
         PageEntry& e = p.pages[page];
         auto it = backing.find({p.id, page});
-        if (it != backing.end()) { // page-in from the backing store
+        if (it != backing.end()) {
+            // Restore the page from the backing store
+            if (it->second.data.size() != frame_size) {
+                return false;
+            }
+
             std::memcpy(dst, it->second.data.data(), frame_size);
+
             backing.erase(it);
             backing_dirty = true;
-            e.dirty = true; // the only copy now lives in RAM
+
+            // The restored page is now in physical memory
+            e.dirty = true;
         } else {
+            // New page: initialize its contents to zero
             std::memset(dst, 0, frame_size);
             e.dirty = false;
         }
@@ -763,7 +722,9 @@ bool parse_instruction(const std::string& raw, Instruction& ins) {
         return true;
     }
 
-    std::istringstream is(s);
+    std::string norm = s;
+    for (char& ch : norm) if (ch == '(' || ch == ')' || ch == ',') ch = ' ';
+    std::istringstream is(norm);
     std::vector<std::string> t;
     for (std::string w; is >> w;) t.push_back(w);
     std::string op = t[0];
@@ -798,38 +759,84 @@ bool parse_instruction(const std::string& raw, Instruction& ins) {
     return false;
 }
 
-// screen -c parser: `text` is everything after the memory size, e.g. "DECLARE a 1; PRINT(\"hi\"); ..."
+// parse to valid instruction list (or return false if invalid). Handles unescaping and splitting by semicolons.
 bool parse_program(const std::string& text, std::vector<Instruction>& out) {
-    std::string t = trim(text);
-    if (t.size() < 2 || t.front() != '"' || t.back() != '"') return false;
-    t = t.substr(1, t.size() - 2);
+    out.clear();
 
-    // unescape \" -> "
-    std::string un;
-    for (size_t i = 0; i < t.size(); ++i) {
-        if (t[i] == '\\' && i + 1 < t.size() && t[i + 1] == '"') { un += '"'; ++i; }
-        else un += t[i];
+    std::string t = trim(text);
+
+    // Program must be enclosed in double quotes
+    if (t.size() < 2 || t.front() != '"' || t.back() != '"') {
+        return false;
     }
 
-    // split on ';' (ignoring ';' inside "...")
+    t = t.substr(1, t.size() - 2);
+
+    // Unescape \" into "
+    std::string un;
+
+    for (size_t i = 0; i < t.size(); ++i) {
+        if (t[i] == '\\' && i + 1 < t.size() && t[i + 1] == '"') {
+            un += '"';
+            ++i;
+        } else {
+            un += t[i];
+        }
+    }
+
+    // Split instructions using semicolons.
+    // Ignore semicolons inside PRINT strings.
     std::vector<std::string> parts;
     std::string cur;
     bool inq = false;
+
     for (char ch : un) {
-        if (ch == '"') inq = !inq;
-        if (ch == ';' && !inq) { parts.push_back(cur); cur.clear(); }
-        else cur += ch;
+        if (ch == '"') {
+            inq = !inq;
+        }
+
+        if (ch == ';' && !inq) {
+            parts.push_back(cur);
+            cur.clear();
+        } else {
+            cur += ch;
+        }
     }
+
+    // Reject unmatched quotation marks
+    if (inq) {
+        return false;
+    }
+
     parts.push_back(cur);
 
+    std::vector<Instruction> parsed;
+
     for (const auto& p : parts) {
-        if (trim(p).empty()) continue;
+        if (trim(p).empty()) {
+            continue;
+        }
+
         Instruction ins;
-        if (!parse_instruction(p, ins)) return false;
-        out.push_back(std::move(ins));
+
+        if (!parse_instruction(p, ins)) {
+            return false;
+        }
+
+        parsed.push_back(std::move(ins));
     }
-    return out.size() == SCREEN_C_INS_COUNT;
+
+    // MO2 requirement: 1 to 50 instructions
+    if (parsed.size() < SCREEN_C_MIN_INS ||
+        parsed.size() > SCREEN_C_MAX_INS) {
+        return false;
+    }
+
+    out = std::move(parsed);
+
+    return true;
 }
+
 
 // Moves the process stack forward to the next instruction, returning true if there is a next instruction, false if the process has finished.
 bool advance(Process& proc) {
@@ -874,15 +881,31 @@ bool plan_access(const Process& p, const Instruction& ins, std::vector<uint32_t>
     if (sym) need.push_back(0);   // symbol table lives in page 0
 
     if (ins.type == InsType::READ || ins.type == InsType::WRITE) {
-        // valid user addresses: [SYMTAB_BYTES, mem_size - 2]  (a uint16 must fit; symbol table is off-limits)
-        if (ins.addr < SYMTAB_BYTES || static_cast<uint64_t>(ins.addr) + 2 > p.mem_size) {
+        // The symbol table occupies the first 64 bytes.
+        // User READ/WRITE operations must stay within the process's memory.
+        const uint64_t access_end = static_cast<uint64_t>(ins.addr) + sizeof(uint16_t);
+
+        if (access_end > p.mem_size) {
             bad_addr = ins.addr;
             return false;
         }
+
+        // Verify that the calculated pages are valid.
         uint32_t p1 = ins.addr / g_mem.frame_size;
-        uint32_t p2 = (ins.addr + 1) / g_mem.frame_size;   // a uint16 can straddle two pages
-        if (std::find(need.begin(), need.end(), p1) == need.end()) need.push_back(p1);
-        if (std::find(need.begin(), need.end(), p2) == need.end()) need.push_back(p2);
+        uint32_t p2 = (ins.addr + 1) / g_mem.frame_size;
+
+        if (p1 >= p.pages.size() || p2 >= p.pages.size()) {
+            bad_addr = ins.addr;
+            return false;
+        }
+
+        if (std::find(need.begin(), need.end(), p1) == need.end()) {
+            need.push_back(p1);
+        }
+
+        if (std::find(need.begin(), need.end(), p2) == need.end()) {
+            need.push_back(p2);
+        }
     }
     return true;
 }
@@ -1019,6 +1042,20 @@ struct Scheduler {
 
         if (!c.proc) {
             if (ready.empty()) {
+                c.busy = false;
+                c.last.reset();
+                ++idle_ticks;
+                return;
+            }
+            size_t active_cores = 0;
+            for (size_t i = 0; i < cores.size(); ++i) {
+                if (i != ci && cores[i].proc != nullptr) {
+                    ++active_cores;
+                }
+            }
+
+            const size_t max_concurrent = std::max<size_t>(1, g_mem.num_frames);
+            if (active_cores >= max_concurrent) {
                 c.busy = false;
                 c.last.reset();
                 ++idle_ticks;
@@ -1288,6 +1325,12 @@ void cmd_process_smi() {
 
 // "vmstat": detailed memory / CPU tick / paging counters. "vmstat -f" also prints the frame table.
 void cmd_vmstat(std::string_view args) {
+    // check for invalid arguments
+    if (!args.empty() && args != "-f") {
+        print_message("invalid command");
+        return;
+    }
+
     std::ostringstream os;
     {
         std::lock_guard<std::mutex> lock(g_scheduler.m);
@@ -1390,73 +1433,132 @@ void process_screen(const ProcPtr& proc) {
     }
 }
 
+// lists processes, creates a new process, or reopens an existing process screen
 void cmd_screen(std::string_view args) {
     std::istringstream iss{std::string(args)};
     std::string flag, name;
+
     iss >> flag >> name;
 
     if (flag == "-ls") {
-        cmd_screen_ls();
-    } else if (flag == "-s" && !name.empty()) {
-        std::string size_s;
-        iss >> size_s;
-        uint64_t mem = 0;
-        if (size_s.empty()) {
-            mem = random_proc_mem();
-        } else if (!parse_mem_pow2(size_s, mem)) {
-            print_message("invalid memory allocation");
-            return;
-        }
-        ProcPtr proc = g_scheduler.create_process(name, static_cast<uint32_t>(mem));
-        if (!proc) print_message("Process " + name + " already exists.");
-        else       process_screen(proc);
-    } else if (flag == "-c" && !name.empty()) {
-        std::string size_s;
-        if (!(iss >> size_s)) {
+        std::string extra;
+
+        if (iss >> extra) {
             print_message("invalid command");
             return;
         }
+
+        cmd_screen_ls();
+    }
+
+    // Create a process with a specified memory allocation
+    else if (flag == "-s" && !name.empty()) {
+        std::string size_s;
+        std::string extra;
+
+        if (!(iss >> size_s) || (iss >> extra)) {
+            print_message("invalid command");
+            return;
+        }
+
         uint64_t mem = 0;
+
         if (!parse_mem_pow2(size_s, mem)) {
             print_message("invalid memory allocation");
             return;
         }
-        std::string rest;
-        std::getline(iss, rest);
-        std::vector<Instruction> prog;
-        if (!parse_program(rest, prog)) {
-            print_message("invalid command");
-            return;
-        }
-        ProcPtr proc = g_scheduler.create_process(name, static_cast<uint32_t>(mem), &prog);
-        if (!proc) print_message("Process " + name + " already exists.");
-        else       process_screen(proc);
-    } else if (flag == "-r" && !name.empty()) {
-        ProcPtr proc;
-        bool violated = false;
-        std::string vtime; uint32_t vaddr = 0;
-        {
-            std::lock_guard<std::mutex> lock(g_scheduler.m);
-            auto it = g_scheduler.by_name.find(name);
-            if (it != g_scheduler.by_name.end()) {
-                if (it->second->state != State::FINISHED) proc = it->second;
-                else if (it->second->violated) {
-                    violated = true; vtime = it->second->violation_time; vaddr = it->second->violation_addr;
-                }
-            }
-        }
-        if (violated) {
-            print_message("Process " + name + " shut down due to memory access violation error that occurred at " +
-                          vtime + ". " + to_hex(vaddr) + " invalid.");
-        } else if (!proc) {
-            print_message("Process " + name + " not found.");
+
+        ProcPtr proc = g_scheduler.create_process(
+            name, static_cast<uint32_t>(mem)
+        );
+
+        if (!proc) {
+            print_message("Process " + name + " already exists.");
         } else {
             process_screen(proc);
         }
-    } else {
+    }
+
+    // Create a process with user-defined instructions
+    else if (flag == "-c" && !name.empty()) {
+        std::string rest;
+        std::getline(iss, rest);
+        std::string trimmed_rest = trim(rest);
+
+        uint32_t mem = g_config.max_mem_per_proc;
+        std::string prog_text = trimmed_rest;
+
+        // Optional: if the caller explicitly included a power-of-2 size before the quoted program,
+        // e.g. `screen -c proc1 256 "DECLARE ..."`, parse it; otherwise use default proc mem.
+        if (!trimmed_rest.empty() && trimmed_rest[0] != '"') {
+            std::istringstream rest_iss(trimmed_rest);
+            std::string maybe_size;
+            if (rest_iss >> maybe_size) {
+                uint64_t parsed_mem = 0;
+                if (!parse_mem_pow2(maybe_size, parsed_mem)) {
+                    print_message("invalid memory allocation");
+                    return;
+                }
+                mem = static_cast<uint32_t>(parsed_mem);
+                std::getline(rest_iss, prog_text);
+            }
+        }
+
+        std::vector<Instruction> prog;
+        if (!parse_program(prog_text, prog)) {
+            print_message("invalid command");
+            return;
+        }
+
+        ProcPtr proc = g_scheduler.create_process(name, mem, &prog);
+        if (!proc) print_message("Process " + name + " already exists.");
+        else       process_screen(proc);
+    }
+
+    // Reopen an existing process screen
+    else if (flag == "-r" && !name.empty()) {
+        ProcPtr proc;
+        bool violated = false;
+
+        std::string vtime;
+        uint32_t vaddr = 0;
+
+        {
+            std::lock_guard<std::mutex> lock(g_scheduler.m);
+
+            auto it = g_scheduler.by_name.find(name);
+
+            if (it != g_scheduler.by_name.end()) {
+                if (it->second->state != State::FINISHED) {
+                    proc = it->second;
+                } else if (it->second->violated) {
+                    violated = true;
+                    vtime = it->second->violation_time;
+                    vaddr = it->second->violation_addr;
+                }
+            }
+        }
+
+        if (violated) {
+            print_message(
+                "Process " + name +
+                " shut down due to memory access violation error that occurred at " +
+                vtime + ". " + to_hex(vaddr) + " invalid."
+            );
+        }
+        else if (!proc) {
+            print_message("Process " + name + " not found.");
+        }
+        else {
+            process_screen(proc);
+        }
+    }
+
+    else {
         print_message("invalid command");
     }
 }
+
 
 
 int main() {
