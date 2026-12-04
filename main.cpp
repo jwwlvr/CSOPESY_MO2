@@ -765,6 +765,11 @@ bool parse_program(const std::string& text, std::vector<Instruction>& out) {
 
     std::string t = trim(text);
 
+    if (t.empty()) {
+        err = "Parameters do not match.";
+        return false;
+    }
+
     // Program must be enclosed in double quotes
     if (t.size() < 2 || t.front() != '"' || t.back() != '"') {
         return false;
@@ -827,6 +832,11 @@ bool parse_program(const std::string& text, std::vector<Instruction>& out) {
     }
 
     // MO2 requirement: 1 to 50 instructions
+    if (parsed.empty()) {  
+        err = "Parameters do not match.";
+        return false;
+    }
+    
     if (parsed.size() < SCREEN_C_MIN_INS ||
         parsed.size() > SCREEN_C_MAX_INS) {
         return false;
@@ -1444,7 +1454,7 @@ void cmd_screen(std::string_view args) {
         std::string extra;
 
         if (iss >> extra) {
-            print_message("invalid command");
+            print_message("Invalid Command. Parameters do not match.");
             return;
         }
 
@@ -1457,14 +1467,14 @@ void cmd_screen(std::string_view args) {
         std::string extra;
 
         if (!(iss >> size_s) || (iss >> extra)) {
-            print_message("invalid command");
+            print_message("Invalid Command. Parameters do not match.");
             return;
         }
 
         uint64_t mem = 0;
 
         if (!parse_mem_pow2(size_s, mem)) {
-            print_message("invalid memory allocation");
+            print_message("Invalid Command. Invalid memory allocation.");
             return;
         }
 
@@ -1496,7 +1506,7 @@ void cmd_screen(std::string_view args) {
             if (rest_iss >> maybe_size) {
                 uint64_t parsed_mem = 0;
                 if (!parse_mem_pow2(maybe_size, parsed_mem)) {
-                    print_message("invalid memory allocation");
+                    print_message("Invalid Command. Invalid memory allocation.");
                     return;
                 }
                 mem = static_cast<uint32_t>(parsed_mem);
@@ -1505,8 +1515,9 @@ void cmd_screen(std::string_view args) {
         }
 
         std::vector<Instruction> prog;
-        if (!parse_program(prog_text, prog)) {
-            print_message("invalid command");
+        std::string perr;
+        if (!parse_program(prog_text, prog, perr)) {
+            print_message(perr.empty() ? "Invalid Command. Invalid program." : "Invalid Command. " + perr);
             return;
         }
 
@@ -1555,7 +1566,7 @@ void cmd_screen(std::string_view args) {
     }
 
     else {
-        print_message("invalid command");
+        print_message("Invalid Command. Unknown command.");
     }
 }
 
