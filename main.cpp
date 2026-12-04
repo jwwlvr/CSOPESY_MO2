@@ -766,7 +766,6 @@ bool parse_program(const std::string& text, std::vector<Instruction>& out) {
     std::string t = trim(text);
 
     if (t.empty()) {
-        err = "Parameters do not match.";
         return false;
     }
 
@@ -833,7 +832,6 @@ bool parse_program(const std::string& text, std::vector<Instruction>& out) {
 
     // MO2 requirement: 1 to 50 instructions
     if (parsed.empty()) {  
-        err = "Parameters do not match.";
         return false;
     }
     
@@ -1515,9 +1513,8 @@ void cmd_screen(std::string_view args) {
         }
 
         std::vector<Instruction> prog;
-        std::string perr;
-        if (!parse_program(prog_text, prog, perr)) {
-            print_message(perr.empty() ? "Invalid Command. Invalid program." : "Invalid Command. " + perr);
+        if (!parse_program(prog_text, prog)) {
+            print_message("Invalid command.");
             return;
         }
 
