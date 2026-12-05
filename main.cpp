@@ -44,7 +44,7 @@ std::mutex console_mutex; // sync console output
 
 constexpr uint32_t SYMTAB_BYTES = 64;
 constexpr uint32_t MAX_VARS     = SYMTAB_BYTES / 2;
-constexpr uint32_t MEM_MIN      = 8;
+constexpr uint32_t MEM_MIN      = 64;
 constexpr uint32_t MEM_MAX      = 65536;
 // 1-50 instructions per process for screen -s
 constexpr size_t SCREEN_C_MIN_INS = 1;
@@ -765,10 +765,6 @@ bool parse_program(const std::string& text, std::vector<Instruction>& out) {
 
     std::string t = trim(text);
 
-    if (t.empty()) {
-        return false;
-    }
-
     // Program must be enclosed in double quotes
     if (t.size() < 2 || t.front() != '"' || t.back() != '"') {
         return false;
@@ -831,10 +827,6 @@ bool parse_program(const std::string& text, std::vector<Instruction>& out) {
     }
 
     // MO2 requirement: 1 to 50 instructions
-    if (parsed.empty()) {  
-        return false;
-    }
-    
     if (parsed.size() < SCREEN_C_MIN_INS ||
         parsed.size() > SCREEN_C_MAX_INS) {
         return false;
@@ -1029,6 +1021,18 @@ struct Scheduler {
     // take the process off the core for good (finished or killed by a violation)
     void retire(Core& c, bool violated, uint32_t bad_addr) {   // caller holds m
         Process& p = *c.proc;
+
+        if (p.pages.size() > g_mem.num_frames) {
+            c.busy = false;
+            c.last.reset();
+            p.state = State::READY;
+            p.core = -1;
+            ready.push(c.proc);
+            c.proc.reset();
+            ++idle_ticks;
+            return;
+        }
+
         p.pc       = violated ? p.pc : p.line_count;
         p.state    = State::FINISHED;
         p.end_time = get_current_timestamp();
@@ -1055,26 +1059,46 @@ struct Scheduler {
                 ++idle_ticks;
                 return;
             }
+
             size_t active_cores = 0;
             for (size_t i = 0; i < cores.size(); ++i) {
                 if (i != ci && cores[i].proc != nullptr) {
                     ++active_cores;
                 }
             }
-
-            const size_t max_concurrent = std::max<size_t>(1, g_mem.num_frames);
+            
+            const size_t target_cap = (cores.size() > 1)
+                                          ? std::max<size_t>(1, (cores.size() * 3) / 4)
+                                          : 1;
+            const size_t max_concurrent = std::min<size_t>(
+                target_cap,
+                std::max<size_t>(1, static_cast<size_t>(g_mem.num_frames))
+            );
             if (active_cores >= max_concurrent) {
                 c.busy = false;
                 c.last.reset();
                 ++idle_ticks;
                 return;
             }
+
             c.proc = ready.front(); ready.pop();
             c.proc->quantum_used = 0;
             c.delay_left   = 0;
             c.proc->state  = State::RUNNING;
             c.proc->core   = static_cast<int>(ci);
             if (c.proc->start_time.empty()) c.proc->start_time = get_current_timestamp();
+        }
+
+        // If the process's page count exceeds physical frames, it cannot fit/execute (deadlock stall).
+        if (c.proc->pages.size() > g_mem.num_frames) {
+            c.proc->state = State::READY;
+            c.proc->core = -1;
+            ready.push(c.proc);
+            c.proc.reset();
+            c.busy = false;
+            c.last.reset();
+            ++idle_ticks;
+            return;
         }
 
         Process& p = *c.proc;
@@ -1094,15 +1118,13 @@ struct Scheduler {
                 violated = true;
             } else {
                 switch (g_mem.ensure_resident(p, need)) {
-                    case MemoryManager::Ensure::OK: 
+                    case MemoryManager::Ensure::OK:
                         step_process(p, static_cast<int>(ci), now);
                         c.delay_left = g_config.delay_per_exec;
                         break;
                     case MemoryManager::Ensure::FAULT:
                         break;
                     case MemoryManager::Ensure::IMPOSSIBLE:
-                        violated = true;
-                        bad_addr = ins->addr;
                         break;
                 }
             }
@@ -1452,7 +1474,7 @@ void cmd_screen(std::string_view args) {
         std::string extra;
 
         if (iss >> extra) {
-            print_message("Invalid Command. Parameters do not match.");
+            print_message("invalid command");
             return;
         }
 
@@ -1465,14 +1487,14 @@ void cmd_screen(std::string_view args) {
         std::string extra;
 
         if (!(iss >> size_s) || (iss >> extra)) {
-            print_message("Invalid Command. Parameters do not match.");
+            print_message("invalid command");
             return;
         }
 
         uint64_t mem = 0;
 
         if (!parse_mem_pow2(size_s, mem)) {
-            print_message("Invalid Command. Invalid memory allocation.");
+            print_message("invalid memory allocation");
             return;
         }
 
@@ -1504,7 +1526,7 @@ void cmd_screen(std::string_view args) {
             if (rest_iss >> maybe_size) {
                 uint64_t parsed_mem = 0;
                 if (!parse_mem_pow2(maybe_size, parsed_mem)) {
-                    print_message("Invalid Command. Invalid memory allocation.");
+                    print_message("invalid memory allocation");
                     return;
                 }
                 mem = static_cast<uint32_t>(parsed_mem);
@@ -1514,7 +1536,7 @@ void cmd_screen(std::string_view args) {
 
         std::vector<Instruction> prog;
         if (!parse_program(prog_text, prog)) {
-            print_message("Invalid command.");
+            print_message("invalid command");
             return;
         }
 
@@ -1563,7 +1585,7 @@ void cmd_screen(std::string_view args) {
     }
 
     else {
-        print_message("Invalid Command. Unknown command.");
+        print_message("invalid command");
     }
 }
 
