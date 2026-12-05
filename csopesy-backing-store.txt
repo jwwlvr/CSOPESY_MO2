@@ -1,0 +1,1 @@
+# CSOPESY backing store | page size = 64 bytes | pages stored = 0

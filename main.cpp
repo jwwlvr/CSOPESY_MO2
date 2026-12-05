@@ -1120,7 +1120,7 @@ struct Scheduler {
                 switch (g_mem.ensure_resident(p, need)) {
                     case MemoryManager::Ensure::OK:
                         step_process(p, static_cast<int>(ci), now);
-                        c.delay_left = g_config.delay_per_exec;
+                        c.delay_left = (g_config.delay_per_exec > 0) ? g_config.delay_per_exec - 1 : 0;
                         break;
                     case MemoryManager::Ensure::FAULT:
                         break;
