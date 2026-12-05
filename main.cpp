@@ -44,7 +44,7 @@ std::mutex console_mutex; // sync console output
 
 constexpr uint32_t SYMTAB_BYTES = 64;
 constexpr uint32_t MAX_VARS     = SYMTAB_BYTES / 2;
-constexpr uint32_t MEM_MIN      = 64;
+constexpr uint32_t MEM_MIN      = 8;
 constexpr uint32_t MEM_MAX      = 65536;
 // 1-50 instructions per process for screen -s
 constexpr size_t SCREEN_C_MIN_INS = 1;
